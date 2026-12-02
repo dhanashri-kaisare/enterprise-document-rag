@@ -1,5 +1,8 @@
+import json
+import os
 import re
 import time
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 from langchain_core.prompts import ChatPromptTemplate
@@ -34,6 +37,7 @@ Answer:
 """)
 
 NO_ANSWER = "I could not find sufficient information in the uploaded documents."
+TELEMETRY_LOG_PATH = os.getenv("TELEMETRY_LOG_PATH", "logs/telemetry.jsonl")
 
 # Cosine similarity pre-filter for dense vector candidates
 MIN_COSINE_SIMILARITY = 0.15
@@ -48,6 +52,16 @@ _reranker = None
 
 def _tokenize(text: str) -> list[str]:
     return re.findall(r"\w+", text.lower())
+
+
+def _log_telemetry(record: dict) -> None:
+    """Append one structured JSON telemetry record per query."""
+    try:
+        os.makedirs(os.path.dirname(TELEMETRY_LOG_PATH), exist_ok=True)
+        with open(TELEMETRY_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass  # Never fail a user query if log writing fails
 
 
 def reset_caches():
@@ -81,6 +95,7 @@ def get_reranker():
         _reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
     return _reranker
 
+
 def hybrid_retrieve_and_rerank(
     question: str,
     vector_store,
@@ -91,8 +106,11 @@ def hybrid_retrieve_and_rerank(
     1. Dense Vector Search (FAISS) + Lexical Keyword Search (BM25)
     2. Optional document-scoped metadata filtering
     3. Reciprocal Rank Fusion (RRF) + Cross-Encoder Reranking
+    Returns: (reranked_results, dense_found_count, retrieval_ms, rerank_ms)
     """
-    # 1. Dense semantic search (fetch wider pool if filtering by filename)
+    ret_start = time.perf_counter()
+
+    # 1. Dense semantic search
     fetch_k = 20 if filename_filter else 8
     dense_results = vector_store.similarity_search_with_score(question, k=fetch_k)
     dense_candidates = [
@@ -125,23 +143,26 @@ def hybrid_retrieve_and_rerank(
     cosine_map = {}
 
     for rank, (doc, cos_score) in enumerate(dense_candidates):
-        key = (doc.metadata.get("filename", "unknown"), doc.page_content)
+        key = (doc.metadata.get("filename", "unknown"), doc.metadata.get("page", 0), doc.page_content)
         doc_map[key] = doc
         cosine_map[key] = cos_score
         rrf_scores[key] = rrf_scores.get(key, 0.0) + (1.0 / (60 + rank + 1))
 
     for rank, (doc, _) in enumerate(bm25_candidates):
-        key = (doc.metadata.get("filename", "unknown"), doc.page_content)
+        key = (doc.metadata.get("filename", "unknown"), doc.metadata.get("page", 0), doc.page_content)
         doc_map[key] = doc
         rrf_scores[key] = rrf_scores.get(key, 0.0) + (1.0 / (60 + rank + 1))
 
+    retrieval_ms = (time.perf_counter() - ret_start) * 1000
+
     if not doc_map:
-        return [], len(dense_results)
+        return [], len(dense_results), retrieval_ms, 0.0
 
     fused_keys = sorted(rrf_scores.keys(), key=lambda k: rrf_scores[k], reverse=True)[:8]
     fused_docs = [doc_map[k] for k in fused_keys]
 
     # 4. Cross-Encoder Reranking
+    rerank_start = time.perf_counter()
     reranker = get_reranker()
     pairs = [(question, doc.page_content) for doc in fused_docs]
     rerank_scores = reranker.predict(pairs)
@@ -152,30 +173,46 @@ def hybrid_retrieve_and_rerank(
             reranked.append((doc, cosine_map.get(key, 0.0), float(r_score)))
 
     reranked.sort(key=lambda item: item[2], reverse=True)
-    return reranked[:top_k], len(dense_results)
+    rerank_ms = (time.perf_counter() - rerank_start) * 1000
+
+    return reranked[:top_k], len(dense_results), retrieval_ms, rerank_ms
 
 
 def answer_question(question: str, filename_filter: str | None = None) -> dict:
+    total_start = time.perf_counter()
     vector_store = get_vector_store()
 
     if vector_store is None:
         raise ValueError("No documents have been indexed yet.")
 
-    retrieval_start = time.perf_counter()
-    relevant_results, dense_found = hybrid_retrieve_and_rerank(
+    relevant_results, dense_found, retrieval_ms, rerank_ms = hybrid_retrieve_and_rerank(
         question,
         vector_store,
         top_k=4,
         filename_filter=filename_filter,
     )
-    retrieval_ms = (time.perf_counter() - retrieval_start) * 1000
-    print(f"Hybrid retrieval + reranking latency: {retrieval_ms:.2f} ms")
 
     if not relevant_results:
+        total_ms = (time.perf_counter() - total_start) * 1000
+        latency = {
+            "retrieval_ms": round(retrieval_ms, 2),
+            "rerank_ms": round(rerank_ms, 2),
+            "llm_ms": 0.0,
+            "total_ms": round(total_ms, 2),
+        }
+        _log_telemetry({
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "query": question,
+            "refused": True,
+            "chunk_ids": [],
+            **latency,
+        })
         return {
             "answer": NO_ANSWER,
+            "refused": True,
             "sources": [],
             "context": "",
+            "latency": latency,
             "retrieval": {
                 "chunks_found": dense_found,
                 "chunks_accepted": 0,
@@ -186,17 +223,29 @@ def answer_question(question: str, filename_filter: str | None = None) -> dict:
 
     context_parts = []
     sources = []
+    chunk_ids = []
 
-    for document, cos_score, rerank_score in relevant_results:
+    for idx, (document, cos_score, rerank_score) in enumerate(relevant_results):
         filename = document.metadata.get("filename", "unknown")
+        # Convert 0-indexed PyPDF page numbers to 1-indexed if integer
+        page = document.metadata.get("page") or 1
+        snippet = " ".join(document.page_content.split())[:220]
+        if len(document.page_content) > 220:
+            snippet += "..."
+
+        chunk_id = f"{filename}:p{page}:c{idx}"
+        chunk_ids.append(chunk_id)
 
         context_parts.append(
-            f"Source: {filename}\n"
+            f"Source: {filename} (Page {page})\n"
             f"Content: {document.page_content}"
         )
 
         sources.append({
-            "filename": filename,
+            "file": filename,
+            "filename": filename,  # Kept for backward compatibility
+            "page": page,
+            "snippet": snippet,
             "content": document.page_content,
             "cosine_similarity": round(cos_score, 4),
             "rerank_score": round(rerank_score, 4),
@@ -204,16 +253,43 @@ def answer_question(question: str, filename_filter: str | None = None) -> dict:
 
     context = "\n\n".join(context_parts)
 
+    llm_start = time.perf_counter()
     chain = prompt | llm
     response = chain.invoke({
         "context": context,
         "question": question,
     })
+    llm_ms = (time.perf_counter() - llm_start) * 1000
+    answer_text = response.content.strip()
+    refused = NO_ANSWER.lower() in answer_text.lower()
+
+    # Guarantee zero sources on refusal path
+    if refused:
+        sources = []
+        chunk_ids = []
+
+    total_ms = (time.perf_counter() - total_start) * 1000
+    latency = {
+        "retrieval_ms": round(retrieval_ms, 2),
+        "rerank_ms": round(rerank_ms, 2),
+        "llm_ms": round(llm_ms, 2),
+        "total_ms": round(total_ms, 2),
+    }
+
+    _log_telemetry({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "query": question,
+        "refused": refused,
+        "chunk_ids": chunk_ids,
+        **latency,
+    })
 
     return {
-        "answer": response.content,
+        "answer": answer_text,
+        "refused": refused,
         "sources": sources,
         "context": context,
+        "latency": latency,
         "retrieval": {
             "chunks_found": dense_found,
             "chunks_accepted": len(relevant_results),

@@ -18,7 +18,7 @@ def ask_question(request: QuestionRequest):
     try:
         result = answer_question(request.question, filename_filter=request.filename)
 
-        if not result.get("context"):
+        if result.get("refused") or not result.get("context"):
             validation = {"is_supported": False, "validation": "NOT_SUPPORTED"}
         else:
             validation = validate_answer(context=result["context"], answer=result["answer"])
@@ -26,7 +26,9 @@ def ask_question(request: QuestionRequest):
         return {
             "question": request.question,
             "answer": result["answer"],
+            "refused": result.get("refused", False),
             "sources": result["sources"],
+            "latency": result.get("latency", {}),
             "validation": validation,
         }
     except ValueError as exc:

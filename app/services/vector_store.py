@@ -12,15 +12,20 @@ def get_embeddings():
     )
 
 
-def create_vector_store(chunks: list[str], filename: str):
+def create_vector_store(
+    chunks: list[str],
+    filename: str,
+    metadatas: list[dict] | None = None,
+):
     embeddings = get_embeddings()
-    metadatas = [{"filename": filename} for _ in chunks]
+    if metadatas is None:
+        metadatas = [{"filename": filename} for _ in chunks]
 
     return FAISS.from_texts(
         texts=chunks,
         embedding=embeddings,
         metadatas=metadatas,
-        distance_strategy="MAX_INNER_PRODUCT"
+        distance_strategy="MAX_INNER_PRODUCT",
     )
 
 

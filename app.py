@@ -74,25 +74,41 @@ def ask_bot(message, history, scope):
 
     try:
         result = answer_question(message, filename_filter=filename_filter)
-        if not result.get("context"):
-            val_badge = "⚠️ **Answer Validation:** `NOT_SUPPORTED`"
+        refused = result.get("refused", False)
+
+        if refused or not result.get("context"):
+            val_badge = "🚫 **Status:** `REFUSED (Out-of-Scope / Unsupported)`"
         else:
             val = validate_answer(context=result["context"], answer=result["answer"])
             status = val.get("validation", "NOT_SUPPORTED")
             icon = "✅" if val.get("is_supported") else "⚠️"
             val_badge = f"{icon} **Answer Validation:** `{status}`"
 
+        lat = result.get("latency", {})
+        latency_badge = ""
+        if lat:
+            latency_badge = (
+                f" | ⏱️ **Latency:** `{lat.get('total_ms', 0):.0f} ms` "
+                f"*(Retrieval: `{lat.get('retrieval_ms', 0):.0f} ms`, "
+                f"Rerank: `{lat.get('rerank_ms', 0):.0f} ms`, "
+                f"LLM: `{lat.get('llm_ms', 0):.0f} ms`)*"
+            )
+
         sources_md = ""
-        if result["sources"]:
-            lines = ["\n\n---\n**📚 Retrieved & Reranked Sources:**"]
+        if not refused and result.get("sources"):
+            lines = ["\n\n---\n**📚 Cited Sources (Page-Level Grounding):**"]
             for s in result["sources"]:
+                page_num = s.get("page", 1)
+                snippet = s.get("snippet", s.get("content", "")[:220]).strip()
                 lines.append(
-                    f"- **{s['filename']}** *(Cosine: `{s['cosine_similarity']}` | Rerank: `{s['rerank_score']}`)*\n"
-                    f"  > {s['content'][:220].strip()}..."
+                    f"- **{s['file']} — Page {page_num}** *(Rerank Score: `{s['rerank_score']}` | Cosine: `{s['cosine_similarity']}`)*\n"
+                    f"  > {snippet}"
                 )
             sources_md = "\n".join(lines)
+        elif refused:
+            sources_md = "\n\n---\n*No sources cited (query refused to prevent hallucination).*"
 
-        full_reply = f"{result['answer']}\n\n{val_badge}{sources_md}"
+        full_reply = f"{result['answer']}\n\n{val_badge}{latency_badge}{sources_md}"
     except Exception as exc:
         full_reply = f"❌ Error: {exc}"
 
