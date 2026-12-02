@@ -1,10 +1,14 @@
 import json
+import os
 import re
 from pathlib import Path
 import pytest
 from dotenv import load_dotenv
 from langchain_groq import ChatGroq
-from app.services.rag_service import answer_question
+
+from app.services.document_pipeline import process_document
+from app.services.rag_service import answer_question, reset_caches
+from app.services.vector_store import load_vector_store
 
 load_dotenv()
 
@@ -14,8 +18,29 @@ with open(DATASET_PATH, "r", encoding="utf-8") as f:
 
 judge_llm = ChatGroq(
     model="openai/gpt-oss-20b",
-    temperature=0
+    temperature=0,
+    api_key=os.getenv("GROQ_API_KEY", "test-key"),
 )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ensure_indexed_documents():
+    """Automatically indexes the policy documents on fresh CI runners if no vector store exists."""
+    if load_vector_store() is not None:
+        return
+
+    project_root = Path(__file__).resolve().parent.parent
+    seed_files = [
+        project_root / "data" / "company_policy.txt",
+        project_root / "data" / "sample.txt",
+    ]
+    existing = [p for p in seed_files if p.exists()]
+    if not existing:
+        raise FileNotFoundError("Seed policy documents not found in data/.")
+
+    for doc_path in existing:
+        process_document(str(doc_path), original_filename=doc_path.name)
+    reset_caches()
 
 
 def judge_response(question: str, expected: str, actual: str, context: str, answerable: bool) -> dict:
