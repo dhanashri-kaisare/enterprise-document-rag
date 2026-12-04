@@ -4,9 +4,9 @@ from uuid import uuid4
 import streamlit as st
 from langchain_core.prompts import ChatPromptTemplate
 
+from app.services.agent_service import run_agentic_rag
 from app.services.document_pipeline import process_document
 from app.services.rag_service import (
-    answer_question,
     get_vector_store,
     hybrid_retrieve_and_rerank,
     llm,
@@ -19,7 +19,7 @@ DATA_DIR = Path("data")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 st.set_page_config(
-    page_title="Enterprise Policy Intelligence & RAG Auditor",
+    page_title="Enterprise Policy Intelligence & Agentic RAG Auditor",
     page_icon="🛡️",
     layout="wide",
 )
@@ -40,8 +40,12 @@ def get_indexed_documents() -> list[str]:
     return sorted(docs)
 
 
-def generate_cited_answer(question: str, filename_filter: str | None = None) -> dict:
-    """Runs Hybrid Search + Cross-Encoder Reranking and enforces numbered inline citations [1], [2]."""
+def generate_cited_answer(
+    question: str,
+    filename_filter: str | None = None,
+    use_agentic: bool = True,
+) -> dict:
+    """Runs either LangGraph Agentic RAG or Single-Pass Hybrid Search + Reranking with inline citations."""
     vector_store = get_vector_store()
     if vector_store is None:
         return {
@@ -49,10 +53,68 @@ def generate_cited_answer(question: str, filename_filter: str | None = None) -> 
             "sources": [],
             "context": "",
             "latency_ms": 0.0,
+            "agent_trace": [],
+            "rewrites": 0,
         }
 
+    if use_agentic:
+        agent_res = run_agentic_rag(question, filename_filter=filename_filter)
+        if agent_res["refused"] or not agent_res["sources"]:
+            return {
+                "answer": agent_res["answer"],
+                "sources": [],
+                "context": "",
+                "latency_ms": agent_res["latency"]["total_ms"],
+                "agent_trace": agent_res.get("agent_trace", []),
+                "rewrites": agent_res.get("rewrites", 0),
+            }
+
+        context_parts = []
+        sources = []
+        for idx, src in enumerate(agent_res["sources"], start=1):
+            fname = src["filename"]
+            page = src.get("page", 1)
+            context_parts.append(f"[{idx}] Source: {fname} (Page {page})\nContent: {src['content']}")
+            sources.append({
+                "id": idx,
+                "filename": fname,
+                "page": page,
+                "content": src["content"],
+                "cosine_similarity": src["cosine_similarity"],
+                "rerank_score": src["rerank_score"],
+            })
+
+        context = "\n\n".join(context_parts)
+        cited_prompt = ChatPromptTemplate.from_template("""
+You are an Enterprise Document Auditor. Answer the question strictly using the numbered sources below.
+Rules:
+1. Cite the supporting source numbers inline at the end of claims like [1] or [1][2].
+2. Recognize common synonyms (e.g., "remote work" = "work-from-home", "vacation" = "paid leave").
+3. Never invent facts not explicitly present in the context.
+4. If the context does not contain the answer, reply exactly:
+   "I could not find sufficient information in the uploaded documents."
+
+Numbered Context:
+{context}
+
+Question:
+{question}
+
+Grounded Answer with Inline Citations:
+""")
+        response = (cited_prompt | llm).invoke({"context": context, "question": question})
+        return {
+            "answer": response.content,
+            "sources": sources,
+            "context": context,
+            "latency_ms": agent_res["latency"]["total_ms"],
+            "agent_trace": agent_res.get("agent_trace", []),
+            "rewrites": agent_res.get("rewrites", 0),
+        }
+
+    # Standard Single-Pass Hybrid RAG
     t0 = time.perf_counter()
-    relevant_results, _ = hybrid_retrieve_and_rerank(
+    relevant_results, _, _, _ = hybrid_retrieve_and_rerank(
         question, vector_store, top_k=4, filename_filter=filename_filter
     )
     latency_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -63,16 +125,20 @@ def generate_cited_answer(question: str, filename_filter: str | None = None) -> 
             "sources": [],
             "context": "",
             "latency_ms": latency_ms,
+            "agent_trace": [],
+            "rewrites": 0,
         }
 
     context_parts = []
     sources = []
     for idx, (doc, cos_score, rerank_score) in enumerate(relevant_results, start=1):
         fname = doc.metadata.get("filename", "unknown")
-        context_parts.append(f"[{idx}] Source: {fname}\nContent: {doc.page_content}")
+        page = doc.metadata.get("page") or 1
+        context_parts.append(f"[{idx}] Source: {fname} (Page {page})\nContent: {doc.page_content}")
         sources.append({
             "id": idx,
             "filename": fname,
+            "page": page,
             "content": doc.page_content,
             "cosine_similarity": round(cos_score, 4),
             "rerank_score": round(rerank_score, 4),
@@ -102,6 +168,8 @@ Grounded Answer with Inline Citations:
         "sources": sources,
         "context": context,
         "latency_ms": latency_ms,
+        "agent_trace": [],
+        "rewrites": 0,
     }
 
 
@@ -112,8 +180,8 @@ def compare_two_documents(doc_a: str, doc_b: str, focus_topic: str) -> str:
         return "No documents indexed."
 
     query = focus_topic.strip() or "key terms policies rules numbers obligations eligibility"
-    res_a, _ = hybrid_retrieve_and_rerank(query, vector_store, top_k=4, filename_filter=doc_a)
-    res_b, _ = hybrid_retrieve_and_rerank(query, vector_store, top_k=4, filename_filter=doc_b)
+    res_a, _, _, _ = hybrid_retrieve_and_rerank(query, vector_store, top_k=4, filename_filter=doc_a)
+    res_b, _, _, _ = hybrid_retrieve_and_rerank(query, vector_store, top_k=4, filename_filter=doc_b)
 
     ctx_a = "\n".join([f"- {d.page_content}" for d, _, _ in res_a]) or "No matching sections found."
     ctx_b = "\n".join([f"- {d.page_content}" for d, _, _ in res_b]) or "No matching sections found."
@@ -182,14 +250,56 @@ Format the output cleanly with these exact sections:
     return (audit_prompt | llm).invoke({"filename": filename, "text": full_text}).content
 
 
+def render_agent_trace(trace: list[dict]) -> None:
+    """Render the LangGraph Retrieve -> Grade -> Rewrite -> Synthesize reasoning steps."""
+    if not trace:
+        return
+    with st.expander("🧠 Agent Execution Trace (LangGraph CRAG Loop)", expanded=False):
+        for step in trace:
+            name = step.get("step", "").upper()
+            if name == "RETRIEVE":
+                st.markdown(
+                    f"- **🔍 RETRIEVE (Attempt {step.get('attempt', 1)})**: `{step.get('query')}` "
+                    f"→ Accepted **{step.get('chunks_accepted', 0)}** chunks (`{step.get('ms', 0)} ms`)"
+                )
+            elif name == "GRADE":
+                verdict = step.get("verdict", "")
+                icon = "✅" if verdict == "sufficient" else "⚠️"
+                st.markdown(
+                    f"- **{icon} GRADE**: `{verdict}` ({step.get('reason', step.get('ms', 0))} ms)"
+                )
+            elif name == "REWRITE":
+                st.markdown(
+                    f"- **✍️ REWRITE (Retry {step.get('attempt', 1)})**: `{step.get('rewritten_query')}` "
+                    f"(`{step.get('ms', 0)} ms`)"
+                )
+            elif name == "SYNTHESIZE":
+                st.markdown(
+                    f"- **📝 SYNTHESIZE**: `{step.get('verdict', '')}`"
+                )
+
+
 # ---------------- HEADER ----------------
-st.title("🛡️ Enterprise Policy Intelligence & RAG Auditor")
+st.title("🛡️ Enterprise Policy Intelligence & Agentic RAG Auditor")
 st.caption(
-    "Hybrid Search (FAISS + BM25 RRF) • Cross-Encoder Reranking • Inline Citations • Cross-Document Conflict Detection"
+    "LangGraph Self-Correcting Agent • Hybrid Search (FAISS + BM25 RRF) • Cross-Encoder Reranking • Page Citations"
 )
 
 # ---------------- SIDEBAR ----------------
 with st.sidebar:
+    st.header("⚙️ Retrieval Engine Mode")
+    rag_mode = st.radio(
+        "Select Pipeline",
+        options=[
+            "Agentic RAG (LangGraph Self-Correcting)",
+            "Standard Hybrid RAG (Single-Pass)",
+        ],
+        index=0,
+        help="Agentic mode runs Retrieve → Grade → Query Rewrite → Synthesize automatically.",
+    )
+    use_agentic_mode = rag_mode.startswith("Agentic")
+
+    st.divider()
     st.header("📁 Knowledge Base Manager")
 
     uploaded_file = st.file_uploader("Upload PDF or TXT document", type=["pdf", "txt"])
@@ -208,7 +318,8 @@ with st.sidebar:
 
                 st.success(f"Indexed **{uploaded_file.name}**!")
                 st.caption(
-                    f"Chunks: `{len(result['chunks'])}` | Characters: `{len(result['text'])}`"
+                    f"Pages: `{result.get('pages', 1)}` | Chunks: `{len(result['chunks'])}` | "
+                    f"Time: `{result.get('duration_ms', 0)} ms`"
                 )
                 st.rerun()
             except Exception as exc:
@@ -236,7 +347,7 @@ with st.sidebar:
 
 # ---------------- MAIN WORKSPACE TABS ----------------
 tab_qa, tab_compare, tab_audit = st.tabs([
-    "💬 Grounded Q&A + Audit Scorecard",
+    "💬 Grounded Q&A + Agent Trace",
     "⚖️ Cross-Document Conflict Detector",
     "📋 Executive Compliance Brief",
 ])
@@ -252,7 +363,7 @@ with tab_qa:
         )
     with col_hint:
         st.info(
-            "💡 **Try asking:** *\"What is the remote work or leave policy?\"* or test hallucination refusal with *\"What was my salary at Google?\"*"
+            "💡 **Try asking:** *\"What is the vacation or remote work policy?\"* or test self-correcting refusal with *\"What is the company pet insurance policy?\"*"
         )
 
     for message in st.session_state.messages:
@@ -260,13 +371,18 @@ with tab_qa:
             st.markdown(message["content"])
             if message["role"] == "assistant" and message.get("metrics"):
                 m = message["metrics"]
-                c1, c2, c3 = st.columns(3)
+                c1, c2, c3, c4 = st.columns(4)
                 c1.metric("Validation Status", m["status"])
                 c2.metric("Top Rerank Score", m["top_rerank"])
-                c3.metric("Hybrid Retrieval Latency", f"{m['latency_ms']} ms")
+                c3.metric("Query Rewrites", m.get("rewrites", 0))
+                c4.metric("Total Latency", f"{m['latency_ms']} ms")
+
+                render_agent_trace(message.get("agent_trace", []))
 
                 for src in message.get("sources", []):
-                    with st.expander(f"[{src['id']}] 📄 {src['filename']} (Rerank: {src['rerank_score']} | Cosine: {src['cosine_similarity']})"):
+                    with st.expander(
+                        f"[{src['id']}] 📄 {src['filename']} (Page {src.get('page', 1)} | Rerank: {src['rerank_score']} | Cosine: {src['cosine_similarity']})"
+                    ):
                         st.write(src["content"])
 
     question = st.chat_input("Ask a question across your indexed documents...")
@@ -277,8 +393,17 @@ with tab_qa:
 
         with st.chat_message("assistant"):
             filename_filter = None if selected_scope == "All Documents" else selected_scope
-            with st.spinner("Running Hybrid Search (FAISS + BM25) & Cross-Encoder Reranking..."):
-                result = generate_cited_answer(question, filename_filter=filename_filter)
+            spinner_text = (
+                "Running LangGraph Agentic Loop (Retrieve → Grade → Rewrite → Synthesize)..."
+                if use_agentic_mode
+                else "Running Hybrid Search (FAISS + BM25) & Cross-Encoder Reranking..."
+            )
+            with st.spinner(spinner_text):
+                result = generate_cited_answer(
+                    question,
+                    filename_filter=filename_filter,
+                    use_agentic=use_agentic_mode,
+                )
                 if not result["context"]:
                     val = {"is_supported": False, "validation": "NOT_SUPPORTED"}
                 else:
@@ -286,28 +411,37 @@ with tab_qa:
 
             answer = result["answer"]
             sources = result["sources"]
+            trace = result.get("agent_trace", [])
+            rewrites = result.get("rewrites", 0)
             status_label = "✅ SUPPORTED" if val.get("is_supported") else "⚠️ NOT_SUPPORTED"
             top_rerank = f"{sources[0]['rerank_score']}" if sources else "N/A"
 
             st.markdown(answer)
 
-            c1, c2, c3 = st.columns(3)
+            c1, c2, c3, c4 = st.columns(4)
             c1.metric("Validation Status", status_label)
             c2.metric("Top Rerank Score", top_rerank)
-            c3.metric("Hybrid Retrieval Latency", f"{result['latency_ms']} ms")
+            c3.metric("Query Rewrites", rewrites)
+            c4.metric("Total Latency", f"{result['latency_ms']} ms")
+
+            render_agent_trace(trace)
 
             if sources:
                 for src in sources:
-                    with st.expander(f"[{src['id']}] 📄 {src['filename']} (Rerank: {src['rerank_score']} | Cosine: {src['cosine_similarity']})"):
+                    with st.expander(
+                        f"[{src['id']}] 📄 {src['filename']} (Page {src.get('page', 1)} | Rerank: {src['rerank_score']} | Cosine: {src['cosine_similarity']})"
+                    ):
                         st.write(src["content"])
 
             st.session_state.messages.append({
                 "role": "assistant",
                 "content": answer,
                 "sources": sources,
+                "agent_trace": trace,
                 "metrics": {
                     "status": status_label,
                     "top_rerank": top_rerank,
+                    "rewrites": rewrites,
                     "latency_ms": result["latency_ms"],
                 },
             })

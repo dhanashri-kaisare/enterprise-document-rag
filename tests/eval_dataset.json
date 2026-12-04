@@ -173,5 +173,75 @@
     "question": "What is the notice period for resignation?",
     "expected_answer": "The provided documents do not mention the resignation notice period.",
     "answerable": false
+  },
+  {
+    "id": "TC26",
+    "category": "agentic_synonym_rewrite",
+    "question": "What is the vacation or remote work policy?",
+    "expected_answer": "Employees receive 18 days of paid leave per year (informing their manager before planned leave), and work-from-home requests require manager approval.",
+    "answerable": true
+  },
+  {
+    "id": "TC27",
+    "category": "agentic_synonym_rewrite",
+    "question": "What healthcare coverage is offered to permanent staff?",
+    "expected_answer": "The company provides health insurance to all full-time employees.",
+    "answerable": true
+  },
+  {
+    "id": "TC28",
+    "category": "agentic_multi_hop",
+    "question": "List every employee entitlement and approval requirement mentioned in the company policy.",
+    "expected_answer": "Employees receive 18 days of paid leave per year, full-time employees receive health insurance, planned leave requires informing the manager beforehand, and work-from-home requests require manager approval.",
+    "answerable": true
+  },
+  {
+    "id": "TC29",
+    "category": "agentic_paraphrase",
+    "question": "If I plan to take time off, what step must I complete beforehand?",
+    "expected_answer": "Employees must inform their manager before taking planned leave.",
+    "answerable": true
+  },
+  {
+    "id": "TC30",
+    "category": "agentic_paraphrase",
+    "question": "Is telecommuting permitted automatically or does it need sign-off?",
+    "expected_answer": "Work-from-home requests require manager approval.",
+    "answerable": true
+  },
+  {
+    "id": "TC31",
+    "category": "agentic_refusal_after_rewrite",
+    "question": "What is the company pet insurance policy?",
+    "expected_answer": "The provided documents do not mention pet insurance.",
+    "answerable": false
+  },
+  {
+    "id": "TC32",
+    "category": "agentic_refusal_after_rewrite",
+    "question": "What is the annual travel or relocation stipend for staff?",
+    "expected_answer": "The provided documents do not mention a travel or relocation stipend.",
+    "answerable": false
+  },
+  {
+    "id": "TC33",
+    "category": "agentic_refusal_after_rewrite",
+    "question": "How much is the annual performance bonus percentage?",
+    "expected_answer": "The provided documents do not mention performance bonuses.",
+    "answerable": false
+  },
+  {
+    "id": "TC34",
+    "category": "agentic_refusal_after_rewrite",
+    "question": "Are employees provided a free gym membership or wellness allowance?",
+    "expected_answer": "The provided documents do not mention gym memberships or wellness allowances.",
+    "answerable": false
+  },
+  {
+    "id": "TC35",
+    "category": "agentic_refusal_after_rewrite",
+    "question": "What is the policy on overtime pay and weekend shift allowances?",
+    "expected_answer": "The provided documents do not mention overtime pay or weekend shift allowances.",
+    "answerable": false
   }
 ]

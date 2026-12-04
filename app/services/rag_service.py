@@ -14,10 +14,20 @@ from app.services.vector_store import load_vector_store
 load_dotenv()
 
 llm = ChatGroq(
-    model="openai/gpt-oss-20b",
-    temperature=0
+    model="qwen/qwen3.8-27b",
+    temperature=0,
+    timeout=15,
+    max_retries=1,
+)
+fallback_llm = ChatGroq(
+    model="openai/gpt-oss-120b",
+    temperature=0,
+    timeout=15,
+    max_retries=1,
 )
 
+llm = llm.with_fallbacks([fallback_llm])
+llm = llm.with_fallbacks([fallback_llm])
 prompt = ChatPromptTemplate.from_template("""
 You are an assistant that answers questions using provided documents.
 

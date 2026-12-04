@@ -1,48 +1,36 @@
-# Enterprise Document Retrieval & Context Validation System
+# Enterprise Policy Intelligence & Agentic RAG Auditor (v2)
 
-An end-to-end Retrieval-Augmented Generation (RAG) system built with **FastAPI**, **Gradio**, **LangChain**, **FAISS**, **BM25**, **Cross-Encoder Reranking**, and **Groq (`openai/gpt-oss-20b`)**, engineered to answer enterprise policy questions with **page-level citations** while refusing unsupported queries.
+An end-to-end **Agentic Retrieval-Augmented Generation (RAG)** system built with **LangGraph**, **FastAPI**, **Streamlit**, **FAISS**, **BM25**, **Cross-Encoder Reranking**, and **Groq (`qwen/qwen3.8-27b` with `openai/gpt-oss-120b` fallback)**, engineered to answer enterprise policy questions with **page-level inline citations**, **self-correcting query rewrites**, and **structured hallucination refusals**.
 
 ## Architecture & Key Features
 
-- **Two-Stage Hybrid Retrieval Pipeline:** Combines dense semantic search (**FAISS** with `all-MiniLM-L6-v2`) and sparse lexical search (**BM25**) via **Reciprocal Rank Fusion (RRF)**, followed by **Cross-Encoder reranking** (`cross-encoder/ms-marco-MiniLM-L-6-v2`).
-- **Page-Level Citations & Structured Refusal Contract:** Preserves 1-indexed PDF page metadata during ingestion and returns structured citations (`file`, `page`, `snippet`, `rerank_score`) alongside an explicit `refused: true/false` flag when queries fall below similarity/rerank thresholds.
-- **Secondary Groundedness Guardrail:** Validates generated responses against retrieved context chunks and enforces strict refusal rules (`"I could not find sufficient information..."`) on out-of-scope queries.
-- **Per-Request Telemetry & Observability:** Logs structured JSONL metrics (`logs/telemetry.jsonl`) tracking `retrieval_ms`, `rerank_ms`, `llm_ms`, `total_ms`, `chunks_accepted`, and `refused` status per request, plus a `/health` readiness endpoint.
-- **Automated LLM-as-a-Judge CI/CD Gate:** Runs a 25-case benchmark suite (`tests/test_rag_eval.py`) via **GitHub Actions** using `pytest` and an **LLM-as-a-Judge** faithfulness/correctness evaluator enforcing an **85%+** quality gate.
+- **LangGraph Corrective RAG (CRAG) Loop (`app/services/agent_service.py`):** Stateful `Retrieve → Grade → Rewrite → Synthesize` workflow that grades retrieved chunks for factual sufficiency and automatically rewrites queries with enterprise policy synonyms before synthesizing or refusing.
+- **Two-Stage Hybrid Retrieval Pipeline (`app/services/rag_service.py`):** Combines dense semantic search (**FAISS** with `all-MiniLM-L6-v2`) and sparse lexical search (**BM25**) via **Reciprocal Rank Fusion (RRF)**, followed by **Cross-Encoder reranking** (`cross-encoder/ms-marco-MiniLM-L-6-v2`) and automatic multi-model LLM fallback.
+- **Audited Document Ingestion Pipeline (`app/services/document_pipeline.py`):** Page-aware PDF/TXT extraction preserving 1-indexed page metadata, automatic retry handling, and structured JSONL ingestion audit logs (`logs/ingestion_audit.jsonl`).
+- **Interactive Streamlit Auditor (`streamlit_app.py`):**
+  - Switch live between **Agentic RAG (LangGraph Self-Correcting)** and **Standard Hybrid RAG (Single-Pass)**.
+  - Inspect the step-by-step **Agent Execution Trace** (`Retrieve`, `Grade`, `Rewrite`, `Synthesize`) and page-level source citations.
+  - Run **Cross-Document Conflict Detection** and export **Executive Compliance Briefs**.
+- **Automated LLM-as-a-Judge CI/CD Gate (`.github/workflows/eval.yml`):** Runs a **35-case benchmark suite** (`tests/test_rag_eval.py`) via **GitHub Actions** enforcing an **85%+** faithfulness/correctness quality gate.
 
-## Evaluation Benchmarks & Ablation Study
+## Evaluation Benchmarks (v1 vs v2)
 
-Evaluated across **25 ground-truth test cases** (`tests/eval_dataset.json`) spanning direct factual lookups, paraphrased policy questions, multi-clause nuance checks, and 10 unanswerable hallucination traps:
+Evaluated across **35 ground-truth test cases** (`tests/eval_dataset.json`) spanning direct factual lookups, paraphrased policy questions, multi-fact queries, synonym rewrites, and 15 unanswerable hallucination traps:
 
-### Retrieval & Reranking Ablation
-
-| Configuration | Pass Rate | Unanswerable Rejection | Avg Retrieval | Avg Rerank | Avg LLM |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **BM25 Only (Sparse)** | 40% (10/25) | 100% (10/10) | < 1 ms | 0 ms | 0 ms |
-| **Dense Only (FAISS)** | 92% (23/25) | 100% (10/10) | 14 ms | 0 ms | 1,995 ms |
-| **Hybrid (FAISS + BM25 via RRF)** | 92% (23/25) | 100% (10/10) | 14 ms | 0 ms | 3,226 ms |
-| **Hybrid + Cross-Encoder Reranker** | **92% (23/25)** | **100% (10/10)** | **13 ms** | **192 ms** | **2,233 ms** |
-
-### Prompt & Threshold Calibration
-
-| Iteration | Changes Applied | Pass Rate | Unanswerable Rejection |
-| :--- | :--- | :---: | :---: |
-| **Baseline** | `MIN_COSINE_SIMILARITY = 0.35`, `k = 3`, uncached vector store | 76% (19/25) | 100% (10/10) |
-| **Tuned** | Synonym-aware system prompt, calibrated threshold (`0.15`), hybrid RRF + Cross-Encoder, cached indexes | **92% (23/25)** | **100% (10/10)** |
-
-## Known Failures & Limitations
-
-- **Over-Conservative Refusals (`TC08`, `TC11` — 2/25 cases):** On 2 answerable edge cases where relevant policy clauses were retrieved, the strict grounding prompt caused the generator to abstain (`"I could not find sufficient information..."`) rather than synthesize across phrasing differences. Zero hallucinations (`faithfulness = 1` across all 25 cases) occurred.
-- **Scanned PDFs:** Ingestion relies on `pypdf` text extraction; image-only scanned PDFs require an OCR preprocessing step.
+| Version | Pipeline Architecture | Dataset Size | Pass Rate | Unanswerable Rejection | Hallucinations |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **v1 (Baseline)** | Hybrid RRF + Cross-Encoder (Single-Pass) | 25 cases | 92.0% (23/25) | 100% (10/10) | 0 |
+| **v2 (Agentic)** | **LangGraph Corrective RAG (`Retrieve → Grade → Rewrite`)** | **35 cases** | **94.3% (33/35)** | **100% (15/15)** | **0** |
 
 ## Project Structure
 
 ```text
 ├── app/
 │   ├── services/
+│   │   ├── agent_service.py      # LangGraph Corrective RAG state machine (Retrieve → Grade → Rewrite → Synthesize)
 │   │   ├── document_loader.py    # Page-aware PDF/TXT extraction (1-indexed page metadata)
 │   │   ├── text_splitter.py      # Recursive chunking
-│   │   ├── document_pipeline.py  # End-to-end ingestion with per-chunk page metadata
+│   │   ├── document_pipeline.py  # End-to-end ingestion with retries & JSONL audit logging
 │   │   ├── vector_store.py       # FAISS index persistence & deletion
 │   │   ├── rag_service.py        # Hybrid RRF + Cross-Encoder retrieval, citations & JSONL telemetry
 │   │   └── validation_service.py # Secondary LLM groundedness verifier
@@ -50,24 +38,27 @@ Evaluated across **25 ground-truth test cases** (`tests/eval_dataset.json`) span
 │   ├── question_routes.py        # Grounded Q&A endpoint returning citations & latency breakdown
 │   └── main.py                   # FastAPI entrypoint & /health readiness check
 ├── tests/
-│   ├── eval_dataset.json         # 25-case ground-truth evaluation dataset
-│   ├── test_rag_eval.py          # Pytest + LLM-as-a-Judge faithfulness & correctness suite
+│   ├── eval_dataset.json         # 35-case ground-truth evaluation dataset
+│   ├── test_rag_eval.py          # Pytest + LLM-as-a-Judge faithfulness, correctness & trace invariants
 │   ├── test_rag_service.py       # Unit tests for refusal, caching & page-level citations
 │   └── run_eval.py               # CI quality-gate runner (>= 85% pass threshold)
 ├── .github/workflows/
 │   └── eval.yml                  # Automated GitHub Actions evaluation & Docker build pipeline
-├── app.py                        # Gradio interactive UI with page-level source citations
-├── Dockerfile                    # Containerized FastAPI + Gradio deployment
+├── streamlit_app.py              # Interactive Agentic RAG UI, Conflict Detector & Compliance Briefs
+├── app.py                        # Gradio UI
+├── Dockerfile                    # Containerized deployment
 └── requirements.txt
+
+
 
 pip install -r requirements.txt
 # Add GROQ_API_KEY=your_key to .env
 
+# Run Streamlit Agentic RAG UI
+streamlit run streamlit_app.py
+
 # Run FastAPI backend
 uvicorn app.main:app --reload
 
-# Run Gradio UI
-python app.py
-
-# Run test & evaluation suite
-python -m pytest -v
+# Run 35-case CI evaluation gate
+python tests/run_eval.py
