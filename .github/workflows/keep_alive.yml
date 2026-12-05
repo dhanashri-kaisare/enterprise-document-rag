@@ -1,0 +1,16 @@
+name: Keep Streamlit Apps Awake
+
+on:
+  schedule:
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping all 3 Streamlit apps
+        run: |
+          curl -s -o /dev/null -w "RAG: %{http_code}\n" https://enterprise-document-rag-ce4wprwzhim9blao8k53g8.streamlit.app/
+          curl -s -o /dev/null -w "Agent: %{http_code}\n" https://linkedin-post-generator-xmmhe6yky7nailagabfejw.streamlit.app/
+          curl -s -o /dev/null -w "UPI: %{http_code}\n" https://upi-payments-intelligence-8m6fxpcy5s7wsgf4aoen2b.streamlit.app/
